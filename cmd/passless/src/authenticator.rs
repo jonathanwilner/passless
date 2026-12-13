@@ -247,6 +247,28 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             }
         }
 
+        let is_registration = crate::hpos_allowlist::is_registration_ceremony(info);
+
+        match crate::hpos_allowlist::check_unattended_ceremony(rp, is_registration) {
+            crate::hpos_allowlist::UnattendedDecision::AutoApprove {
+                matched_domain: base_domain,
+            } => {
+                info!(
+                    "Unattended allowlist matched rp={} (rule={}), auto-accepting UP",
+                    rp, base_domain
+                );
+                return Ok(UpResult::Accepted);
+            }
+            crate::hpos_allowlist::UnattendedDecision::EscapedDeny => {
+                warn!(
+                    "HP-OS escape valve active with PASSLESS_DENY_WHEN_ESCAPED=1; denying UP for rp={}",
+                    rp
+                );
+                return Ok(UpResult::Denied);
+            }
+            crate::hpos_allowlist::UnattendedDecision::Fallthrough => {}
+        }
+
         // Check for E2E test mode (only available in debug builds)
         #[cfg(debug_assertions)]
         {
@@ -255,9 +277,6 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
                 return Ok(UpResult::Accepted);
             }
         }
-
-        let is_registration = info.to_lowercase().contains("registration")
-            && !info.to_lowercase().contains("credential excluded");
 
         let should_verify = if is_registration {
             self.security_config.user_verification_registration
@@ -335,6 +354,28 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
                     return Ok(UvResult::AcceptedWithUp);
                 }
             }
+        }
+
+        let is_registration = crate::hpos_allowlist::is_registration_ceremony(info);
+
+        match crate::hpos_allowlist::check_unattended_ceremony(rp, is_registration) {
+            crate::hpos_allowlist::UnattendedDecision::AutoApprove {
+                matched_domain: base_domain,
+            } => {
+                info!(
+                    "Unattended allowlist matched rp={} (rule={}), auto-accepting UV",
+                    rp, base_domain
+                );
+                return Ok(UvResult::AcceptedWithUp);
+            }
+            crate::hpos_allowlist::UnattendedDecision::EscapedDeny => {
+                warn!(
+                    "HP-OS escape valve active with PASSLESS_DENY_WHEN_ESCAPED=1; denying UV for rp={}",
+                    rp
+                );
+                return Ok(UvResult::Denied);
+            }
+            crate::hpos_allowlist::UnattendedDecision::Fallthrough => {}
         }
 
         #[cfg(debug_assertions)]
@@ -2191,5 +2232,159 @@ mod tests {
 
         let reloaded = storage.read(&credential_id).expect("re-read credential");
         assert_eq!(reloaded.backup_state, CredentialBackupState::NotEligible);
+    }
+
+    #[test]
+    fn test_hpos_unattended_allowlist_callbacks_live_reload_and_escape() {
+        use crate::hpos_allowlist::{
+            ENV_ALLOWLIST_FILE, ENV_DENY_WHEN_ESCAPED, ENV_ESCAPE_DISABLED_FILE,
+            ENV_PROC_CMDLINE_FOR_TEST, ENV_SYSTEM_ESCAPE_FILE_FOR_TEST, TEST_ENV_LOCK,
+        };
+
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp_dir = tempfile::tempdir().expect("create temp directory");
+        let cred_dir = temp_dir.path().join("credentials");
+        std::fs::create_dir_all(&cred_dir).expect("create credential dir");
+        let storage = Arc::new(Mutex::new(
+            LocalStorageAdapter::new(cred_dir).expect("create local storage"),
+        ));
+
+        let pin_storage = Arc::new(Mutex::new(TestPinStorage::new(pin_state_with_pin())));
+        let security_config = SecurityConfig {
+            always_uv: true,
+            user_verification_registration: true,
+            user_verification_authentication: true,
+            ..Default::default()
+        };
+        let pin_config = PinConfig {
+            enforcement: PinEnforcement::Required,
+            ..Default::default()
+        };
+        let callbacks = PasslessCallbacks::new(storage, Some(pin_storage), security_config, pin_config);
+
+        let allowlist_path = temp_dir.path().join("allowlist.json");
+        let audit_path = temp_dir.path().join("state/audit.jsonl");
+        let escape_path = temp_dir.path().join("DISABLED");
+        let sys_escape_path = temp_dir.path().join("sys-DISABLED");
+
+        let keys = [
+            ENV_ALLOWLIST_FILE,
+            ENV_ESCAPE_DISABLED_FILE,
+            ENV_SYSTEM_ESCAPE_FILE_FOR_TEST,
+            ENV_PROC_CMDLINE_FOR_TEST,
+            ENV_DENY_WHEN_ESCAPED,
+            "PASSLESS_E2E_AUTO_ACCEPT_UV",
+        ];
+        let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+
+        // SAFETY: serialized via TEST_ENV_LOCK.
+        unsafe {
+            std::env::set_var(ENV_ALLOWLIST_FILE, &allowlist_path);
+            std::env::set_var(ENV_ESCAPE_DISABLED_FILE, &escape_path);
+            std::env::set_var(ENV_SYSTEM_ESCAPE_FILE_FOR_TEST, &sys_escape_path);
+            std::env::set_var(ENV_PROC_CMDLINE_FOR_TEST, "quiet");
+            std::env::remove_var(ENV_DENY_WHEN_ESCAPED);
+            std::env::remove_var("PASSLESS_E2E_AUTO_ACCEPT_UV");
+        }
+
+        // 1. Before allowlist.json exists: request_uv falls through to Required PIN -> Denied
+        assert_eq!(
+            callbacks
+                .request_uv("Authentication", Some("jonathan"), "login.ext.hp.com")
+                .unwrap(),
+            UvResult::Denied
+        );
+
+        // 2. Write allowlist.json while callbacks already exist -> live reload in 0 ms!
+        std::fs::write(
+            &allowlist_path,
+            serde_json::json!({
+                "version": 1,
+                "unattendedEnabled": true,
+                "auditLogPath": audit_path,
+                "rules": [{
+                    "domain": "hp.com",
+                    "group": "HP",
+                    "includeSubdomains": true,
+                    "enabled": true,
+                    "allowRegistration": false
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            callbacks
+                .request_up("Authentication", Some("jonathan"), "login.ext.hp.com")
+                .unwrap(),
+            UpResult::Accepted
+        );
+        // Auto-approves UV BEFORE PIN enforcement!
+        assert_eq!(
+            callbacks
+                .request_uv("Authentication", Some("jonathan"), "login.ext.hp.com")
+                .unwrap(),
+            UvResult::AcceptedWithUp
+        );
+        // Suffix-spoofed domain falls through to Required PIN -> Denied
+        assert_eq!(
+            callbacks
+                .request_uv("Authentication", Some("jonathan"), "evilhp.com")
+                .unwrap(),
+            UvResult::Denied
+        );
+        // Registration blocked by default -> falls through to Required PIN -> Denied
+        assert_eq!(
+            callbacks
+                .request_uv("Credential registration", Some("jonathan"), "hp.com")
+                .unwrap(),
+            UvResult::Denied
+        );
+        // Credential-excluded registration probe is treated as non-registration -> AcceptedWithUp
+        assert_eq!(
+            callbacks
+                .request_uv(
+                    "Credential registration (credential excluded)",
+                    Some("jonathan"),
+                    "hp.com"
+                )
+                .unwrap(),
+            UvResult::AcceptedWithUp
+        );
+
+        // 3. Escape valve active -> skips unattended auto-approval (falls through to PIN Denied,
+        //    or immediately denies UP/UV when PASSLESS_DENY_WHEN_ESCAPED=1)
+        std::fs::write(&escape_path, "").unwrap();
+        assert_eq!(
+            callbacks
+                .request_uv("Authentication", Some("jonathan"), "hp.com")
+                .unwrap(),
+            UvResult::Denied
+        );
+        unsafe {
+            std::env::set_var(ENV_DENY_WHEN_ESCAPED, "1");
+        }
+        assert_eq!(
+            callbacks
+                .request_up("Authentication", Some("jonathan"), "hp.com")
+                .unwrap(),
+            UpResult::Denied
+        );
+        assert_eq!(
+            callbacks
+                .request_uv("Authentication", Some("jonathan"), "hp.com")
+                .unwrap(),
+            UvResult::Denied
+        );
+
+        for (k, old) in saved {
+            unsafe {
+                match old {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
     }
 }

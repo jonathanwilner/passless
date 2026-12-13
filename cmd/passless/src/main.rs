@@ -5,6 +5,7 @@ mod attestation;
 mod commands;
 mod credential_backup;
 mod fido_profile;
+mod hpos_allowlist;
 mod instance_lock;
 mod hid_capabilities;
 mod logging;

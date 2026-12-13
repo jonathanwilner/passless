@@ -4,6 +4,7 @@ let
   toml = pkgs.formats.toml { };
   environment = cfg.environment
     // lib.optionalAttrs (cfg.gnupgHome != null) { GNUPGHOME = cfg.gnupgHome; }
+    // lib.optionalAttrs (cfg.allowlistFile != null) { PASSLESS_ALLOWLIST_FILE = cfg.allowlistFile; }
     // {
       PASSLESS_INTERACTION_MODE = "desktop";
       PASSLESS_USB_IDENTITY = cfg.usbIdentity;
@@ -53,6 +54,17 @@ in {
       example = "/home/alice/.local/share/passless/gnupg";
       description = "Dedicated GPG home for both the user service and Passless CLI. Existing keys must be provisioned separately.";
     };
+    allowlistFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/home/alice/.config/hpos-auth/allowlist.json";
+      description = "Optional path to the live-reloaded HP-OS unattended RP allowlist JSON file.";
+    };
+    escapeCheck = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Gate the Passless user service on the HP-OS escape-valve kernel command line and DISABLED sentinel files.";
+    };
     settings = lib.mkOption {
       type = toml.type;
       default = { };
@@ -82,6 +94,9 @@ in {
         After = [ "graphical-session.target" ];
         
         PartOf = [ "graphical-session.target" ];
+      } // lib.optionalAttrs cfg.escapeCheck {
+        ConditionKernelCommandLine = "!hpos.auth=off";
+        ConditionPathExists = [ "!/var/lib/hpos-auth/DISABLED" "!%h/.config/hpos-auth/DISABLED" ];
       };
       Service = {
         ExecStart = "${configuredPackage}/bin/passless";
