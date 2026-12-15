@@ -788,13 +788,14 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
         pin_config: PinConfig,
         interaction_manager: Option<Arc<AgentInteractionManager>>,
     ) -> Result<Authenticator<PasslessCallbacks<S, P>>> {
+        let use_agent_options = interaction_manager.is_some();
         Self::build_authenticator_with_interaction_and_options(
             storage,
             pin_storage,
             security_config,
             pin_config,
             interaction_manager,
-            true,
+            use_agent_options,
         )
     }
 
@@ -869,7 +870,7 @@ impl<S: CredentialStorage + 'static, P: PinStorage + 'static>
                 security_config,
                 pin_config.clone(),
                 mgr.clone(),
-                use_agent_options,
+                is_agent,
             ),
             None => PasslessCallbacks::new(
                 storage,
@@ -1673,6 +1674,14 @@ impl<
         match request.first() {
             Some(&0x01) => crate::attestation::rewrite_make_credential(request, response_buffer),
             Some(&0x04) => crate::fido_profile::patch_get_info(response_buffer),
+            Some(&0x0b) => {
+                // CTAP 2.1 §6.9: authenticatorSelection has no response CBOR body
+                // (status byte 0x00 only). soft-fido2-ctap 0.17.0 emits [0x00, 0xa0],
+                // which Chromium DecodeEmptyResponse rejects as CTAP2_ERR_INVALID_CBOR.
+                if response_buffer.as_slice() == [0x00, 0xa0] {
+                    response_buffer.truncate(1);
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -2386,5 +2395,143 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_authenticator_selection() {
+        use crate::hpos_allowlist::{
+            ENV_ALLOWLIST_FILE, ENV_DENY_WHEN_ESCAPED, ENV_ESCAPE_DISABLED_FILE,
+            ENV_PROC_CMDLINE_FOR_TEST, ENV_SYSTEM_ESCAPE_FILE_FOR_TEST, TEST_ENV_LOCK,
+        };
+
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp_dir = tempfile::tempdir().expect("create temp directory");
+        let cred_dir = temp_dir.path().join("credentials");
+        std::fs::create_dir_all(&cred_dir).expect("create credential dir");
+        let storage = LocalStorageAdapter::new(cred_dir).expect("create local storage");
+        assert!(
+            !storage.disable_user_verification(),
+            "LocalStorageAdapter should not delegate user verification to backend"
+        );
+
+        let allowlist_path = temp_dir.path().join("missing-allowlist.json");
+        let escape_path = temp_dir.path().join("DISABLED");
+        let sys_escape_path = temp_dir.path().join("sys-DISABLED");
+
+        let keys = [
+            ENV_ALLOWLIST_FILE,
+            ENV_ESCAPE_DISABLED_FILE,
+            ENV_SYSTEM_ESCAPE_FILE_FOR_TEST,
+            ENV_PROC_CMDLINE_FOR_TEST,
+            ENV_DENY_WHEN_ESCAPED,
+            "PASSLESS_E2E_AUTO_ACCEPT_UV",
+        ];
+        struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                for (k, old) in self.0.drain(..) {
+                    // SAFETY: serialized via TEST_ENV_LOCK.
+                    unsafe {
+                        match old {
+                            Some(v) => std::env::set_var(k, v),
+                            None => std::env::remove_var(k),
+                        }
+                    }
+                }
+            }
+        }
+        let _restore = EnvRestore(keys.iter().map(|k| (*k, std::env::var_os(k))).collect());
+
+        // SAFETY: serialized via TEST_ENV_LOCK.
+        unsafe {
+            std::env::set_var(ENV_ALLOWLIST_FILE, &allowlist_path);
+            std::env::set_var(ENV_ESCAPE_DISABLED_FILE, &escape_path);
+            std::env::set_var(ENV_SYSTEM_ESCAPE_FILE_FOR_TEST, &sys_escape_path);
+            std::env::set_var(ENV_PROC_CMDLINE_FOR_TEST, "quiet");
+            std::env::remove_var(ENV_DENY_WHEN_ESCAPED);
+            std::env::remove_var("PASSLESS_E2E_AUTO_ACCEPT_UV");
+        }
+
+        // With user_verification_authentication = false and LocalStorageAdapter
+        // (disable_user_verification() == false), request_up("Select this authenticator", None, "")
+        // returns Ok(UpResult::Accepted) without needing a D-Bus notification daemon.
+        let security_config = SecurityConfig {
+            user_verification_authentication: false,
+            ..Default::default()
+        };
+        let mut service = AuthenticatorService::with_pin_storage(
+            storage,
+            None::<Arc<Mutex<()>>>,
+            security_config,
+            PinConfig::default(),
+        )
+        .expect("create authenticator service");
+
+        let mut response = Vec::new();
+        service
+            .handle(&[0x0b], &mut response)
+            .expect("handle authenticatorSelection (0x0b) accepted");
+        assert_eq!(
+            response,
+            vec![0x00],
+            "CTAP 2.1 §6.9 authenticatorSelection must emit 1-byte status 0x00, not [0x00, 0xa0]"
+        );
+
+        // Activate escape valve with PASSLESS_DENY_WHEN_ESCAPED=1 so request_up returns
+        // Ok(UpResult::Denied) without D-Bus.
+        std::fs::write(&escape_path, "").expect("write escape file");
+        // SAFETY: serialized via TEST_ENV_LOCK.
+        unsafe {
+            std::env::set_var(ENV_DENY_WHEN_ESCAPED, "1");
+        }
+
+        let mut denied_response = Vec::new();
+        service
+            .handle(&[0x0b], &mut denied_response)
+            .expect("handle authenticatorSelection (0x0b) denied");
+        assert_eq!(
+            denied_response,
+            vec![StatusCode::OperationDenied as u8],
+            "Denied authenticatorSelection must emit 1-byte CTAP2_ERR_OPERATION_DENIED (0x27)"
+        );
+    }
+
+    #[cfg(feature = "agent")]
+    #[test]
+    fn test_build_authenticator_with_interaction_respects_manager_presence() {
+        let temp_dir = tempfile::tempdir().expect("create temp directory");
+        let cred_dir = temp_dir.path().join("credentials");
+        std::fs::create_dir_all(&cred_dir).expect("create credential dir");
+        let storage = Arc::new(Mutex::new(
+            LocalStorageAdapter::new(cred_dir).expect("create local storage"),
+        ));
+
+        let mut human_service = AuthenticatorService::with_shared_storage(
+            storage.clone(),
+            None::<Arc<Mutex<()>>>,
+            SecurityConfig::default(),
+            PinConfig::default(),
+        )
+        .expect("create human authenticator service");
+        let mut human_info = Vec::new();
+        human_service
+            .handle(&[0x04], &mut human_info)
+            .expect("handle human GetInfo");
+        assert_eq!(get_info_uv(&human_info), Some(true));
+
+        let interaction_manager = Arc::new(AgentInteractionManager::new());
+        let mut agent_service = AuthenticatorService::with_shared_storage_and_interaction(
+            storage,
+            None::<Arc<Mutex<()>>>,
+            SecurityConfig::default(),
+            PinConfig::default(),
+            interaction_manager,
+        )
+        .expect("create agent authenticator service");
+        let mut agent_info = Vec::new();
+        agent_service
+            .handle(&[0x04], &mut agent_info)
+            .expect("handle agent GetInfo");
+        assert_eq!(get_info_uv(&agent_info), Some(false));
     }
 }
